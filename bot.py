@@ -32,16 +32,21 @@ WEBHOOK_URL = f"{RENDER_EXTERNAL_URL}{WEBHOOK_PATH}" if RENDER_EXTERNAL_URL else
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
-client = genai.Client(api_key=GEMINI_API_KEY)
 
-# Faol Gemini modellari (ustuvorlik tartibida — biri ishlamasa, keyingisi ishlaydi)
+# v1beta API kanalini qat'iy ulash (yangi modellar 404 bermasligi uchun)
+client = genai.Client(
+    api_key=GEMINI_API_KEY,
+    http_options=genai_types.HttpOptions(api_version="v1beta")
+)
+
+# Ustuvor modellar ro'yxati
 ACTIVE_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
+    "gemini-4-hydrogen",
     "gemini-3.6-flash",
     "gemini-3.1-flash-lite",
-    "gemini-4-hydrogen",
-    "gemini-3-flash-preview",
+    "gemini-2.5-flash-lite",
 ]
 
 DB_PATH = "jarvis_memory.db"
@@ -78,16 +83,31 @@ Sening asosiy vazifalaring:
 Javoblaring aniq, tushunarli, tuzilmali va professional bo'lsin.
 """
 
-# --- AQLLI MODEL TANLASH VA GOOGLE QIDIRUV ---
-async def generate_with_fallback(contents, system_instruction=SYSTEM_PROMPT, use_search=True, temperature=0.7):
+# --- AQLLI MODEL TANLASH (RO'YXAT + AVTOMATIK API QIDIRUV + GOOGLE SEARCH) ---
+async def generate_with_fallback(contents, system_instruction=SYSTEM_PROMPT, use_search=True):
     last_error = None
     tools = [{"google_search": {}}] if use_search else None
 
-    for model_name in ACTIVE_MODELS:
+    models_to_try = list(ACTIVE_MODELS)
+    try:
+        async for m in await client.aio.models.list():
+            name = m.name.replace("models/", "")
+            if (
+                "gemini" in name
+                and "tts" not in name
+                and "image" not in name
+                and "live" not in name
+                and "embedding" not in name
+                and name not in models_to_try
+            ):
+                models_to_try.append(name)
+    except Exception as list_err:
+        logging.warning(f"Modellarni ro'yxatdan olishda ogohlantirish: {list_err}")
+
+    for model_name in models_to_try:
         try:
             config = genai_types.GenerateContentConfig(
                 system_instruction=system_instruction,
-                temperature=temperature,
                 tools=tools,
             )
             response = await client.aio.models.generate_content(
@@ -98,11 +118,10 @@ async def generate_with_fallback(contents, system_instruction=SYSTEM_PROMPT, use
             user_settings["last_model"] = model_name
             return response
         except Exception as e:
-            if use_search and "tool" in str(e).lower():
+            if use_search:
                 try:
                     config_no_search = genai_types.GenerateContentConfig(
                         system_instruction=system_instruction,
-                        temperature=temperature,
                     )
                     response = await client.aio.models.generate_content(
                         model=model_name,
@@ -250,7 +269,7 @@ async def cmd_status(message: types.Message):
     await message.answer(
         "📊 <b>Tizim holati:</b>\n"
         f"• <b>Faol AI model:</b> <code>{user_settings['last_model']}</code>\n"
-        f"• <b>Zaxira modellar soni:</b> {len(ACTIVE_MODELS)} ta\n"
+        f"• <b>Zaxira modellar soni:</b> {len(ACTIVE_MODELS)}+ ta\n"
         f"• <b>Ovoz tili:</b> {lang_label}\n"
         f"• <b>Avto-ovoz:</b> {'Yoqilgan' if user_settings['auto_voice'] else 'Ochirilgan'}",
         parse_mode=ParseMode.HTML
@@ -376,7 +395,7 @@ async def handle_text(message: types.Message):
             contents.append(genai_types.Content(role=role, parts=[genai_types.Part.from_text(text=content)]))
         contents.append(genai_types.Content(role="user", parts=[genai_types.Part.from_text(text=message.text)]))
 
-        response = await generate_with_fallback(contents=contents, use_search=True, temperature=0.7)
+        response = await generate_with_fallback(contents=contents, use_search=True)
 
         reply_text = response.text
         await save_message("user", message.text)
